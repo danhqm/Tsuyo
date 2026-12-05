@@ -40,6 +40,9 @@ const emailAddress=value=>{
   if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail('Enter a valid email address.');
   return email;
 };
+// Cloudflare overwrites cf-connecting-ip at Supabase's edge, so clients cannot spoof it.
+// shortcut: x-forwarded-for fallback is only as trustworthy as the proxy in front; verify the header on the live project.
+export const clientIP=req=>req.headers.get('cf-connecting-ip')||req.headers.get('x-forwarded-for')?.split(',')[0].trim()||'unknown';
 export async function hash(value) {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value))),b=>b.toString(16).padStart(2,'0')).join('');
 }
@@ -159,11 +162,11 @@ export function makeCommerce({db,auth,scopedClient,stripe,storeURL,publishableKe
     return {items:snapshot,subtotal_minor:total,discount_minor:0,shipping_minor:0,total_minor:total,currency:'MYR',sandbox:true};
   }
   const actions={
-    async 'sandbox-quote'(body) {await limit('sandbox-bag:quote',100,60);return sandboxQuote(body.items);},
+    async 'sandbox-quote'(body,req) {await limit(`sandbox-bag:quote:${clientIP(req)}`,60,60);return sandboxQuote(body.items);},
     async 'sandbox-checkout'(body,req) {
       if(paymentMode!=='test'||!sandboxBagEnabled)fail('Sandbox bag checkout is not available.',409);
       if(typeof body.access_token!=='string'||!/^[0-9a-f]{64}$/i.test(body.access_token))fail('Start a new checkout request.');
-      const email=emailAddress(body.email);await limit('sandbox-bag:create',50,3600);await limit(`sandbox-bag:${email}`,10,3600);
+      const email=emailAddress(body.email);await limit(`sandbox-bag:create:${clientIP(req)}`,10,3600);await limit(`sandbox-bag:${email}`,10,3600);
       const quote=await sandboxQuote(body.items);
       if(body.expected_total_minor!==quote.total_minor)fail('The test total changed. Refresh it before continuing.',409);
       return payments.storefrontCheckout(quote.items,uuid(body.key),await hash(body.access_token),email,req.headers.get('origin')||storeURL);
@@ -177,9 +180,11 @@ export function makeCommerce({db,auth,scopedClient,stripe,storeURL,publishableKe
       return payments.testCheckout(variant,actor.id,uuid(body.key));
     },
     async 'admin.test-result'(body,req) {const actor=await staff(req);return payments.testResult(body.session_id,actor.id);},
-    async quote(body) {
-      const items=cart(body.items);
-      await limit(`quote:${body.country}:${items.map(x=>x.variant_id).join(',')}`,100,60);
+    async quote(body,req) {
+      const items=cart(body.items),ip=clientIP(req);
+      // Keyed on the caller, not the bag or country, so varying the request cannot reset the counter.
+      await limit(`quote:${ip}`,60,60);
+      if(body.coupon) await limit(`coupon:${ip}`,10,3600);
       return result(db.rpc('store_quote',{p_items:items,p_country:text(body.country,'your country',2).toUpperCase(),
         p_region:text(body.region,'your state or region',120),p_coupon:body.coupon?text(body.coupon,'your promo code',30):null}));
     },
@@ -189,6 +194,8 @@ export function makeCommerce({db,auth,scopedClient,stripe,storeURL,publishableKe
       if(payments&&!(await payments.connection()).connected) fail('The payment connection is not ready. Please try again later.',409);
       if(typeof body.access_token!=='string'||!/^[0-9a-f]{64}$/i.test(body.access_token)) fail('Start a new checkout request.');
       const account=await user(req); const email=emailAddress(account?.user.email||body.email);
+      // Each checkout reserves stock, so cap it per caller as well as per account or email.
+      await limit(`checkout-ip:${clientIP(req)}`,10,3600);
       await limit(`checkout:${account?.user.id||email}`,15,3600);
       const created=await result(db.rpc('store_create_order',{p_key:uuid(body.key),p_customer:account?.user.id||null,p_email:email,
         p_recipient:text(body.recipient,'your full name',120),p_address:delivery(body.address),p_items:cart(body.items),
@@ -211,7 +218,8 @@ export function makeCommerce({db,auth,scopedClient,stripe,storeURL,publishableKe
     async newsletter(body) {
       const email=emailAddress(body.email); if(body.consent!==true) fail('Confirm you would like to receive Tsuyo updates.');
       await limit(`newsletter:${email}`,3,3600);
-      await result(db.from('newsletter_subscribers').upsert({email,status:'subscribed',consent_at:new Date().toISOString()},{onConflict:'email'}));
+      // Never flip an unsubscribed address back on: anyone can submit any email here.
+      await result(db.from('newsletter_subscribers').upsert({email,status:'subscribed',consent_at:new Date().toISOString()},{onConflict:'email',ignoreDuplicates:true}));
       return {message:'You’re on the list. We’ll share fresh drops and updates from Tsuyo.'};
     },
     async unsubscribe(body) {

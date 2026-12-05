@@ -35,6 +35,22 @@ test('staff authorization ignores user-editable metadata; public clients cannot 
   assert.equal((await commerce.handle(request({action:'quote'},{Origin:'https://evil.example'}))).status,403);
   assert.equal((await commerce.handle(request({action:'quote',unused:'a'.repeat(40000)}))).status,413);
 });
+test('rate limits key on the caller IP and newsletter never re-subscribes',async()=>{
+  const {hash}=await import('../supabase/functions/_shared/commerce.mjs');
+  const keys=[];let upsertOptions;
+  const db={rpc:async(name,args)=>{if(name==='store_rate_limit')keys.push(args.p_key);return {data:name==='store_rate_limit'?true:{},error:null};},
+    from:()=>({upsert:async(_row,options)=>{upsertOptions=options;return {data:null,error:null};}})};
+  const commerce=makeCommerce({storeURL:'https://tsuyo.example',publishableKey:'public-key',db});
+  const items=[{variant_id:id,quantity:1}],ip={'cf-connecting-ip':'203.0.113.7'};
+  await commerce.handle(request({action:'quote',items,country:'MY',region:'Selangor'},ip));
+  await commerce.handle(request({action:'quote',items:[{variant_id:id,quantity:2}],country:'SG',region:'Central'},ip));
+  assert.equal(keys[0],keys[1],'varying bag or country must not reset the counter');
+  assert.equal(keys[0],await hash('quote:203.0.113.7'));
+  await commerce.handle(request({action:'quote',items,country:'MY',region:'Selangor',coupon:'GUESS'},ip));
+  assert.ok(keys.includes(await hash('coupon:203.0.113.7')));
+  assert.equal((await commerce.handle(request({action:'newsletter',email:'test@example.com',consent:true}))).status,200);
+  assert.equal(upsertOptions.ignoreDuplicates,true);
+});
 test('webhook verifies the raw-body signature, ignores unrelated sessions and retries failed writes',async()=>{
   const stripe=new Stripe('sk_test_local_fixture_only');const secret='whsec_local_fixture_only';let settled=0;
   const commerce={settle:async()=>{settled++;}};
